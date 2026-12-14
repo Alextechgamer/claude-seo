@@ -20,6 +20,7 @@ import argparse
 import base64
 import json
 import os
+import statistics
 import sys
 import time
 from typing import Any, Optional
@@ -65,6 +66,10 @@ POLL_INITIAL_DELAY = 2.0
 POLL_MAX_DELAY = 60.0
 POLL_MULTIPLIER = 2.0
 POLL_MAX_ATTEMPTS = 15
+
+# Task status codes that mean "not finished yet, keep polling".
+# 40601 = Task In Queue, 40602 = Task Handed (in progress).
+PENDING_TASK_CODES = {40601, 40602}
 
 
 # ---------------------------------------------------------------------------
@@ -151,16 +156,32 @@ def _poll_results(
         data = resp.json()
 
         status = data.get("status_code")
-        if status == 20000:
-            tasks = data.get("tasks", [])
-            if tasks and tasks[0].get("status_code") == 20000:
-                return data
-            # Task not ready yet
-            task_status = tasks[0].get("status_code") if tasks else None
-            if task_status and task_status != 40601:
-                # 40601 = "Task In Queue" -- keep polling
-                # Other errors: return the error
-                return data
+        if isinstance(status, int) and 50000 <= status < 60000:
+            # Provider-side server error: retry on the next poll.
+            delay = min(delay * POLL_MULTIPLIER, POLL_MAX_DELAY)
+            continue
+        if status != 20000:
+            # Top-level failure (auth, quota, malformed request): terminal.
+            return {
+                "error": "api_error",
+                "status_code": status,
+                "message": data.get("status_message", "Unknown API error"),
+            }
+        tasks = data.get("tasks") or []
+        task = tasks[0] if tasks and isinstance(tasks[0], dict) else {}
+        task_status = task.get("status_code")
+        if task_status == 20000:
+            return data
+        if task_status and task_status not in PENDING_TASK_CODES:
+            # Terminal task-level failure inside a successful envelope. Never
+            # hand it back as data: callers would read it as an empty market.
+            return {
+                "error": "task_error",
+                "status_code": task_status,
+                "task_id": task_id,
+                "message": task.get("status_message", "Task failed"),
+            }
+        # Pending (or no task yet) -- keep polling
 
         delay = min(delay * POLL_MULTIPLIER, POLL_MAX_DELAY)
 
@@ -181,12 +202,30 @@ def _extract_task_id(response: dict[str, Any]) -> Optional[str]:
 def _extract_items(response: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract result items from DataForSEO response envelope."""
     items = []
-    for task in response.get("tasks", []):
-        for result in task.get("result", []):
-            task_items = result.get("items")
+    for task in response.get("tasks") or []:
+        # DataForSEO sends "result": null for tasks with no data; treat as empty.
+        for result in task.get("result") or []:
+            task_items = (result or {}).get("items")
             if task_items:
                 items.extend(task_items)
     return items
+
+
+def _product_summary(normalized: list[dict[str, Any]]) -> dict[str, Any]:
+    """Price/rating summary shared by the search and compare commands."""
+    prices = [p["price"] for p in normalized if p["price"] is not None]
+    ratings = [p["rating"] for p in normalized if p["rating"] > 0]
+    return {
+        "price_min": min(prices) if prices else None,
+        "price_max": max(prices) if prices else None,
+        "price_median": statistics.median(prices) if prices else None,
+        "avg_rating": round(sum(ratings) / len(ratings), 2) if ratings else None,
+        "avg_reviews": (
+            round(sum(p["reviews_count"] for p in normalized) / len(normalized), 1)
+            if normalized
+            else None
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -306,29 +345,13 @@ def cmd_search(args):
     items = _extract_items(result_resp)
     normalized = [_normalize_product(item, marketplace) for item in items]
 
-    # Compute summary statistics
-    prices = [p["price"] for p in normalized if p["price"] is not None]
-    ratings = [p["rating"] for p in normalized if p["rating"] > 0]
-
     output = {
         "status": "success",
         "marketplace": marketplace,
         "keyword": args.keyword,
         "location_code": args.location,
         "total_results": len(normalized),
-        "summary": {
-            "price_min": min(prices) if prices else None,
-            "price_max": max(prices) if prices else None,
-            "price_median": sorted(prices)[len(prices) // 2] if prices else None,
-            "avg_rating": round(sum(ratings) / len(ratings), 2) if ratings else None,
-            "avg_reviews": (
-                round(
-                    sum(p["reviews_count"] for p in normalized) / len(normalized), 1
-                )
-                if normalized
-                else None
-            ),
-        },
+        "summary": _product_summary(normalized),
         "products": normalized,
     }
     json.dump(output, sys.stdout, indent=2)
@@ -423,25 +446,24 @@ def cmd_compare(args):
 
         items = _extract_items(result_resp)
         normalized = [_normalize_product(item, marketplace) for item in items]
-        prices = [p["price"] for p in normalized if p["price"] is not None]
-        ratings = [p["rating"] for p in normalized if p["rating"] > 0]
 
         results[marketplace] = {
             "total_results": len(normalized),
-            "price_min": min(prices) if prices else None,
-            "price_max": max(prices) if prices else None,
-            "price_median": sorted(prices)[len(prices) // 2] if prices else None,
-            "avg_rating": round(sum(ratings) / len(ratings), 2) if ratings else None,
-            "avg_reviews": (
-                round(sum(p["reviews_count"] for p in normalized) / len(normalized), 1)
-                if normalized
-                else None
-            ),
+            **_product_summary(normalized),
             "products": normalized[:20],  # Top 20 per marketplace for context size
         }
 
+    failed = [m for m, r in results.items() if "error" in r]
+    if not failed:
+        status = "success"
+    elif len(failed) == len(results):
+        status = "error"
+    else:
+        status = "partial"
+
     output = {
-        "status": "success",
+        "status": status,
+        "failed_sources": failed,
         "keyword": args.keyword,
         "location_code": args.location,
         "comparison": results,
