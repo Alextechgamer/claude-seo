@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `dataforseo_costs.py check` now atomically reserves the estimate under the
+  ledger lock and returns a `reservation_id`; `log --reservation` settles it,
+  the new `release` command drops it, and abandoned reservations expire after
+  15 minutes, so concurrent callers cannot overcommit the daily limit.
+- `install.ps1` honours `CLAUDE_SEO_REPO_URL` to clone from another source,
+  such as a local checkout in CI.
+
+### Fixed
+
+- Windows smoke workflow: pull requests install their own checked-out
+  revision instead of a same-named branch of the upstream repository.
+- `dataforseo_costs.py` rejects zero/negative counts and days and
+  negative or non-finite costs, thresholds and limits, fails closed on
+  ledgers with such values, and emits strict JSON.
+- `dataforseo_merchant.py` reports failed provider tasks as structured
+  errors instead of empty results, no longer crashes on a null `result`,
+  marks comparisons as `partial` or `error` when sources fail, and computes
+  a true median for even-sized price lists.
+- `ga4_report.py` period users come from an undated `totalUsers` query
+  instead of summing daily distinct users.
+- `google_report.py` renders totals-only Search Console data without
+  crashing, counts distinct returned queries, and labels partial totals.
+- Banana `batch.py` accepts prompt-only rows under headers with optional
+  columns and keeps stdout to one JSON document.
+
 ## [2.3.1] - 2026-09-10
 
 ### Added
