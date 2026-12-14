@@ -15,11 +15,20 @@ Set CLAUDE_SEO_CONFIG_DIR to point both somewhere else (used by the tests).
 Usage:
     python dataforseo_costs.py estimate <endpoint> [--count N]
     python dataforseo_costs.py check <endpoint> [--count N]
-    python dataforseo_costs.py log <endpoint> <cost> [--note TEXT]
+    python dataforseo_costs.py log <endpoint> <cost> [--reservation ID] [--note TEXT]
+    python dataforseo_costs.py release <reservation_id>
     python dataforseo_costs.py summary [--days N]
     python dataforseo_costs.py today
     python dataforseo_costs.py config [--mode always|threshold|none] [--threshold AMOUNT] [--daily-limit AMOUNT]
     python dataforseo_costs.py reset
+
+`check` is an atomic check-and-reserve: under the ledger's exclusive lock it
+counts settled spend plus unexpired reservations against the daily limit and,
+unless blocked, records a reservation for the estimate. `log` settles it (pass
+the returned `reservation_id`; without one, the oldest unexpired reservation
+for the same endpoint is settled). `release` drops a reservation for a call
+that will not run. Abandoned reservations expire after
+RESERVATION_TTL_SECONDS.
 
 Original concept: Matej Marjanovic (Pro Hub Challenge)
 Security fixes: config path corrected to ~/.config/claude-seo/
@@ -27,9 +36,12 @@ Security fixes: config path corrected to ~/.config/claude-seo/
 
 import argparse
 import json
+import math
 import os
 import sys
 import tempfile
+import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -127,6 +139,10 @@ WARN_ENDPOINTS = {
     "merchant_amazon_products_search",
 }
 
+# Unsettled reservations stop counting against the budget after this long, so
+# a caller that crashes between `check` and `log` cannot hold budget forever.
+RESERVATION_TTL_SECONDS = 15 * 60
+
 DEFAULT_CONFIG = {
     "mode": "threshold",
     "threshold": 0.50,
@@ -135,14 +151,61 @@ DEFAULT_CONFIG = {
 }
 
 
+class LedgerError(RuntimeError):
+    """The ledger could not be read or written safely."""
+
+
+class InputError(ValueError):
+    """A command-line value was rejected before touching any state."""
+
+
+def _reject_constant(name):
+    """json parse_constant hook: NaN/Infinity are never valid amounts."""
+    raise ValueError(f"non-finite number {name}")
+
+
+def _is_amount(value):
+    """True for a finite, nonnegative int/float (bool excluded)."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
+def _require_amount(name, value):
+    if not _is_amount(value):
+        raise InputError(f"{name} must be a finite, nonnegative number (got {value!r}).")
+    return value
+
+
+def _require_positive_int(name, value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise InputError(f"{name} must be a positive integer (got {value!r}).")
+    return value
+
+
 def _load_config():
     """Load or create configuration."""
     if CONFIG_FILE.exists():
-        with open(CONFIG_FILE) as f:
-            cfg = json.load(f)
+        try:
+            with open(CONFIG_FILE) as f:
+                cfg = json.load(f, parse_constant=_reject_constant)
+        except ValueError as exc:
+            raise LedgerError(
+                f"Cost config {CONFIG_FILE} is not valid JSON ({exc}). "
+                "Inspect the file, then repair or remove it."
+            ) from exc
         # Merge defaults for missing keys
         for k, v in DEFAULT_CONFIG.items():
             cfg.setdefault(k, v)
+        for key in ("threshold", "daily_limit"):
+            if not _is_amount(cfg[key]):
+                raise LedgerError(
+                    f"Cost config {CONFIG_FILE} has an invalid {key} "
+                    f"({cfg[key]!r}); it must be a finite, nonnegative number."
+                )
         return cfg
     return dict(DEFAULT_CONFIG)
 
@@ -151,11 +214,12 @@ def _save_config(cfg):
     """Save configuration."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     with open(CONFIG_FILE, "w") as f:
-        json.dump(cfg, f, indent=2)
+        json.dump(cfg, f, indent=2, allow_nan=False)
 
 
-class LedgerError(RuntimeError):
-    """The ledger could not be read or written safely."""
+def _emit(result):
+    """Write one strict JSON document to stdout."""
+    json.dump(result, sys.stdout, indent=2, allow_nan=False)
 
 
 def _lock(handle, exclusive):
@@ -189,11 +253,11 @@ def _unlock(handle):
 def _read_ledger():
     """Read the ledger. Caller must hold the lock."""
     if not LEDGER_FILE.exists():
-        return {"entries": []}
+        return {"entries": [], "reservations": []}
     try:
         with open(LEDGER_FILE) as f:
-            ledger = json.load(f)
-    except json.JSONDecodeError as exc:
+            ledger = json.load(f, parse_constant=_reject_constant)
+    except ValueError as exc:
         raise LedgerError(
             f"Spend ledger {LEDGER_FILE} is not valid JSON ({exc}). Refusing to "
             "continue from a zero balance, which would under-report spend. "
@@ -204,6 +268,34 @@ def _read_ledger():
             f"Spend ledger {LEDGER_FILE} has an unexpected shape (no 'entries' "
             "list). Inspect the file, then repair or remove it."
         )
+    for i, entry in enumerate(ledger["entries"]):
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("timestamp"), str)
+            or not _is_amount(entry.get("cost"))
+        ):
+            raise LedgerError(
+                f"Spend ledger {LEDGER_FILE} entry {i} is malformed (needs a "
+                "timestamp string and a finite, nonnegative cost). Inspect the "
+                "file, then repair or remove it."
+            )
+    reservations = ledger.setdefault("reservations", [])
+    if not isinstance(reservations, list):
+        raise LedgerError(
+            f"Spend ledger {LEDGER_FILE} has a non-list 'reservations' field. "
+            "Inspect the file, then repair or remove it."
+        )
+    for i, res in enumerate(reservations):
+        if (
+            not isinstance(res, dict)
+            or not isinstance(res.get("id"), str)
+            or not _is_amount(res.get("estimate_usd"))
+            or not _is_amount(res.get("expires_at_epoch"))
+        ):
+            raise LedgerError(
+                f"Spend ledger {LEDGER_FILE} reservation {i} is malformed. "
+                "Inspect the file, then repair or remove it."
+            )
     return ledger
 
 
@@ -218,7 +310,7 @@ def _write_ledger(ledger):
     )
     try:
         with os.fdopen(fd, "w") as f:
-            json.dump(ledger, f, indent=2)
+            json.dump(ledger, f, indent=2, allow_nan=False)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, LEDGER_FILE)
@@ -271,10 +363,27 @@ def _today_spend(ledger):
     )
 
 
+def _purge_expired(ledger, now=None):
+    """Drop reservations past their expiry. Caller must hold the write lock."""
+    now = time.time() if now is None else now
+    ledger["reservations"] = [
+        r for r in ledger["reservations"] if r["expires_at_epoch"] > now
+    ]
+
+
+def _reserved_total(ledger, now=None):
+    """Sum of unexpired reservations."""
+    now = time.time() if now is None else now
+    return sum(
+        r["estimate_usd"] for r in ledger.get("reservations", [])
+        if r["expires_at_epoch"] > now
+    )
+
+
 def cmd_estimate(args):
     """Estimate cost for an API call."""
     endpoint = args.endpoint
-    count = args.count or 1
+    count = _require_positive_int("count", args.count)
     unit_cost = COST_TABLE.get(endpoint)
 
     if unit_cost is None:
@@ -293,7 +402,7 @@ def cmd_estimate(args):
                 "endpoint": endpoint,
                 "message": f"Unknown endpoint '{endpoint}'. Cost not in database."
             }
-        json.dump(result, sys.stdout, indent=2)
+        _emit(result)
         return
 
     total = unit_cost * count
@@ -304,15 +413,19 @@ def cmd_estimate(args):
         "count": count,
         "total_cost_usd": round(total, 4),
     }
-    json.dump(result, sys.stdout, indent=2)
+    _emit(result)
 
 
 def cmd_check(args):
-    """Check if an API call should proceed (cost + approval logic)."""
+    """Atomically check whether an API call fits the budget and reserve it.
+
+    The decision and the reservation happen under one exclusive ledger lock,
+    so concurrent callers cannot all be approved against the same remaining
+    balance.
+    """
     cfg = _load_config()
-    ledger = _ledger_snapshot()
     endpoint = args.endpoint
-    count = args.count or 1
+    count = _require_positive_int("count", args.count)
     unit_cost = COST_TABLE.get(endpoint)
     if unit_cost is None:
         result = {
@@ -322,25 +435,49 @@ def cmd_check(args):
             "message": f"Unknown endpoint '{endpoint}' — cost not in database. Requires explicit approval.",
             "estimated_cost_usd": 0.05,
         }
-        json.dump(result, sys.stdout, indent=2)
+        _emit(result)
         return
     total = unit_cost * count
-    today_total = _today_spend(ledger)
     daily_limit = cfg.get("daily_limit", 10.00)
     mode = cfg.get("mode", "threshold")
     threshold = cfg.get("threshold", 0.50)
 
-    # Check daily limit
-    if today_total + total > daily_limit:
-        result = {
-            "status": "blocked",
-            "reason": "daily_limit_exceeded",
-            "today_spend_usd": round(today_total, 4),
-            "this_call_usd": round(total, 4),
-            "daily_limit_usd": daily_limit,
-            "message": f"Daily limit ${daily_limit:.2f} would be exceeded. Today's spend: ${today_total:.2f}, this call: ${total:.2f}."
-        }
-        json.dump(result, sys.stdout, indent=2)
+    with _locked_ledger(write=True) as ledger:
+        now = time.time()
+        _purge_expired(ledger, now)
+        today_total = _today_spend(ledger)
+        reserved = _reserved_total(ledger, now)
+        committed = today_total + reserved
+
+        # Check daily limit against settled spend plus outstanding reservations
+        if committed + total > daily_limit:
+            result = {
+                "status": "blocked",
+                "reason": "daily_limit_exceeded",
+                "today_spend_usd": round(today_total, 4),
+                "reserved_usd": round(reserved, 4),
+                "this_call_usd": round(total, 4),
+                "daily_limit_usd": daily_limit,
+                "message": (
+                    f"Daily limit ${daily_limit:.2f} would be exceeded. "
+                    f"Today's spend: ${today_total:.2f}, reserved by in-flight "
+                    f"calls: ${reserved:.2f}, this call: ${total:.2f}."
+                ),
+            }
+        else:
+            reservation = {
+                "id": uuid.uuid4().hex,
+                "endpoint": endpoint,
+                "count": count,
+                "estimate_usd": total,
+                "created": datetime.now().isoformat(),
+                "expires_at_epoch": now + RESERVATION_TTL_SECONDS,
+            }
+            ledger["reservations"].append(reservation)
+            result = None
+
+    if result is not None:
+        _emit(result)
         return
 
     # Check approval mode
@@ -365,20 +502,36 @@ def cmd_check(args):
         "count": count,
         "total_cost_usd": round(total, 4),
         "today_spend_usd": round(today_total, 4),
-        "daily_remaining_usd": round(daily_limit - today_total, 4),
+        "reserved_usd": round(reserved, 4),
+        "daily_remaining_usd": round(daily_limit - committed, 4),
+        "reservation_id": reservation["id"],
+        "reservation_expires_in_seconds": RESERVATION_TTL_SECONDS,
     }
     if needs_approval:
         result["approval_reason"] = approval_reason
         result["message"] = (
             f"This call costs ~${total:.2f}. "
             f"Today's spend: ${today_total:.2f}/${daily_limit:.2f}. "
-            f"Reason: {approval_reason}. Proceed?"
+            f"Reason: {approval_reason}. Proceed? If not, release "
+            f"reservation {reservation['id']}."
         )
-    json.dump(result, sys.stdout, indent=2)
+    _emit(result)
+
+
+def _take_reservation(ledger, reservation_id=None, endpoint=None):
+    """Remove and return a reservation by id, or the oldest for an endpoint."""
+    for i, res in enumerate(ledger["reservations"]):
+        if reservation_id is not None:
+            if res["id"] == reservation_id:
+                return ledger["reservations"].pop(i)
+        elif res.get("endpoint") == endpoint:
+            return ledger["reservations"].pop(i)
+    return None
 
 
 def cmd_log(args):
-    """Log a completed API call cost."""
+    """Log a completed API call cost and settle its reservation."""
+    _require_amount("cost", args.cost)
     entry = {
         "timestamp": datetime.now().isoformat(),
         "endpoint": args.endpoint,
@@ -389,20 +542,40 @@ def cmd_log(args):
     # Read and write inside one lock, so a concurrent log cannot overwrite this
     # entry with a ledger it read before this one was appended.
     with _locked_ledger(write=True) as ledger:
+        _purge_expired(ledger)
+        settled = _take_reservation(
+            ledger, reservation_id=args.reservation, endpoint=args.endpoint
+        )
         ledger["entries"].append(entry)
 
     result = {
         "status": "logged",
         "entry": entry,
         "today_total_usd": round(_today_spend(ledger), 4),
+        "settled_reservation": settled["id"] if settled else None,
     }
-    json.dump(result, sys.stdout, indent=2)
+    if args.reservation and settled is None:
+        # The spend is recorded regardless; the reservation had already
+        # expired or never existed.
+        result["warning"] = f"Reservation {args.reservation} not found or expired."
+    _emit(result)
+
+
+def cmd_release(args):
+    """Release a reservation for a call that will not be made."""
+    with _locked_ledger(write=True) as ledger:
+        _purge_expired(ledger)
+        released = _take_reservation(ledger, reservation_id=args.reservation_id)
+    _emit({
+        "status": "released" if released else "not_found",
+        "reservation_id": args.reservation_id,
+    })
 
 
 def cmd_summary(args):
     """Show spending summary for recent days."""
+    days = _require_positive_int("days", args.days)
     ledger = _ledger_snapshot()
-    days = args.days or 7
     cutoff = (datetime.now() - timedelta(days=days)).isoformat()
 
     recent = [e for e in ledger["entries"] if e["timestamp"] >= cutoff]
@@ -427,7 +600,7 @@ def cmd_summary(args):
         "grand_total_usd": round(sum(e["cost"] for e in recent), 4),
         "total_calls": len(recent),
     }
-    json.dump(result, sys.stdout, indent=2)
+    _emit(result)
 
 
 def cmd_today(args):
@@ -446,6 +619,7 @@ def cmd_today(args):
         by_endpoint[ep]["calls"] += 1
 
     total = sum(e["cost"] for e in today_entries)
+    reserved = _reserved_total(ledger)
     daily_limit = cfg.get("daily_limit", 10.00)
 
     result = {
@@ -453,11 +627,12 @@ def cmd_today(args):
         "date": today,
         "total_usd": round(total, 4),
         "daily_limit_usd": daily_limit,
-        "remaining_usd": round(daily_limit - total, 4),
+        "reserved_usd": round(reserved, 4),
+        "remaining_usd": round(daily_limit - total - reserved, 4),
         "calls": len(today_entries),
         "by_endpoint": {k: {"cost_usd": round(v["cost"], 4), "calls": v["calls"]} for k, v in by_endpoint.items()},
     }
-    json.dump(result, sys.stdout, indent=2)
+    _emit(result)
 
 
 def cmd_config(args):
@@ -472,10 +647,10 @@ def cmd_config(args):
         cfg["mode"] = args.mode
         changed = True
     if args.threshold is not None:
-        cfg["threshold"] = args.threshold
+        cfg["threshold"] = _require_amount("threshold", args.threshold)
         changed = True
     if args.daily_limit is not None:
-        cfg["daily_limit"] = args.daily_limit
+        cfg["daily_limit"] = _require_amount("daily_limit", args.daily_limit)
         changed = True
 
     if changed:
@@ -485,7 +660,7 @@ def cmd_config(args):
         "status": "updated" if changed else "current",
         "config": cfg,
     }
-    json.dump(result, sys.stdout, indent=2)
+    _emit(result)
 
 
 def cmd_reset(args):
@@ -495,7 +670,7 @@ def cmd_reset(args):
             "status": "blocked",
             "message": "Reset requires --confirm flag. This clears today's cost entries.",
         }
-        json.dump(result, sys.stdout, indent=2)
+        _emit(result)
         return
 
     today = _today_str()
@@ -522,7 +697,7 @@ def cmd_reset(args):
         "entries_removed": removed_count,
         "amount_cleared_usd": round(removed_total, 4),
     }
-    json.dump(result, sys.stdout, indent=2)
+    _emit(result)
 
 
 def main():
@@ -545,7 +720,12 @@ def main():
     p_log = sub.add_parser("log", help="Log a completed API call cost")
     p_log.add_argument("endpoint", help="DataForSEO MCP tool name")
     p_log.add_argument("cost", type=float, help="Actual cost in USD")
+    p_log.add_argument("--reservation", help="reservation_id returned by check")
     p_log.add_argument("--note", help="Optional note")
+
+    # release
+    p_rel = sub.add_parser("release", help="Release a reservation for a call that will not run")
+    p_rel.add_argument("reservation_id", help="reservation_id returned by check")
 
     # summary
     p_sum = sub.add_parser("summary", help="Show spending summary")
@@ -569,6 +749,7 @@ def main():
         "estimate": cmd_estimate,
         "check": cmd_check,
         "log": cmd_log,
+        "release": cmd_release,
         "summary": cmd_summary,
         "today": cmd_today,
         "config": cmd_config,
@@ -576,10 +757,10 @@ def main():
     }
     try:
         dispatch[args.command](args)
-    except LedgerError as exc:
+    except (LedgerError, InputError) as exc:
         # Fail closed and loudly. Callers parse stdout as JSON, so keep the
         # contract even on the error path.
-        json.dump({"status": "error", "message": str(exc)}, sys.stdout, indent=2)
+        _emit({"status": "error", "message": str(exc)})
         sys.exit(1)
 
 

@@ -122,6 +122,42 @@ def _gsc_anomaly_warning(gsc_data: dict) -> str:
     return ""
 
 
+_GSC_NON_QUERY_DIMENSIONS = (
+    "page", "country", "device", "date", "hour", "searchAppearance",
+)
+
+
+def _gsc_query_label(row: dict):
+    """Return the search query a GSC row is about, or None.
+
+    Rows from gsc_query.py carry a label per requested dimension. A row
+    without a "query" label is not a query row: it is either a dimensionless
+    aggregate (keys == []) or grouped by another dimension, and its first key
+    must not be shown as a query. Rows with only raw keys (no labels at all)
+    keep the historical query-first reading.
+    """
+    query = row.get("query")
+    if isinstance(query, str) and query:
+        return query
+    if any(dim in row for dim in _GSC_NON_QUERY_DIMENSIONS):
+        return None
+    keys = row.get("keys") or []
+    if keys and isinstance(keys[0], str) and keys[0]:
+        return keys[0]
+    return None
+
+
+def _gsc_query_rows(gsc_data: dict) -> list:
+    """GSC rows that are about a specific search query."""
+    rows = gsc_data.get("rows", []) if isinstance(gsc_data, dict) else []
+    return [r for r in rows if isinstance(r, dict) and _gsc_query_label(r)]
+
+
+def _gsc_totals_partial(gsc_data: dict) -> bool:
+    """True when gsc_query.py flagged the totals as an incomplete row sum."""
+    return isinstance(gsc_data, dict) and gsc_data.get("totals_complete") is False
+
+
 # ─── Chart Setup ─────────────────────────────────────────────────────────────
 
 def _setup_matplotlib():
@@ -323,7 +359,8 @@ def chart_cwv_timeline(data: dict, output_dir: Path) -> str:
 
 def chart_top_queries(data: dict, output_dir: Path) -> str:
     """Generate horizontal bar chart of top queries by impressions."""
-    rows = data.get("rows", [])
+    # Aggregate (dimensionless) or non-query rows have no query to chart.
+    rows = _gsc_query_rows(data)
     if not rows:
         return ""
 
@@ -333,7 +370,7 @@ def chart_top_queries(data: dict, output_dir: Path) -> str:
     if not top:
         return ""
 
-    labels = [r.get("query", r.get("keys", ["?"])[0])[:35] for r in top]
+    labels = [_gsc_query_label(r)[:35] for r in top]
     impressions = [r.get("impressions", 0) for r in top]
     clicks = [r.get("clicks", 0) for r in top]
 
@@ -1248,10 +1285,15 @@ def _build_executive_summary(domain, timestamp, data, report_type):
     # GSC totals
     gsc = data.get("gsc", {})
     if gsc.get("totals"):
+        partial = _gsc_totals_partial(gsc)
         clicks = gsc["totals"].get("clicks", 0)
-        cards.append(("clicks", f"{clicks:,}", "Total Clicks", BRAND["primary"]))
+        cards.append(("clicks", f"{clicks:,}",
+                      "Clicks (partial sum)" if partial else "Total Clicks",
+                      BRAND["primary"]))
         impr = gsc["totals"].get("impressions", 0)
-        cards.append(("impr", f"{impr:,}", "Impressions", BRAND["secondary"]))
+        cards.append(("impr", f"{impr:,}",
+                      "Impressions (partial sum)" if partial else "Impressions",
+                      BRAND["secondary"]))
 
     # Indexation
     inspection = data.get("inspection", {})
@@ -1617,24 +1659,45 @@ def _build_gsc_section(gsc_data, chart_paths, section_num=3, fig_start=1):
         if gsc_warning:
             lines.append(f'  <div class="highlight"><strong>GSC data warning:</strong> '
                          f'{escape(gsc_warning)}</div>')
-        queries_count = gsc_data.get("row_count", 0)
+        partial = _gsc_totals_partial(gsc_data)
+        if partial:
+            notes = [w for w in gsc_data.get("warnings", []) if isinstance(w, str)]
+            detail = " ".join(notes) or (
+                "Site-wide totals were unavailable; figures below are a partial "
+                "sum of the returned rows."
+            )
+            lines.append(f'  <div class="highlight"><strong>Partial data:</strong> '
+                         f'{escape(detail)}</div>')
+        # Distinct queries, not rows: the default query+page dimensions
+        # return one row per (query, page) pair.
+        query_rows = _gsc_query_rows(gsc_data)
+        distinct_queries = len({_gsc_query_label(r) for r in query_rows})
         impr_total = totals.get("impressions", 0)
-        lines.append(f'  <p><strong>{domain}</strong> appeared in <strong>{queries_count}</strong> unique search queries '
-                     f'with <strong>{impr_total:,}</strong> total impressions during this period.</p>')
+        impr_word = "impressions (partial sum)" if partial else "total impressions"
+        if query_rows:
+            lines.append(f'  <p><strong>{domain}</strong> appeared for <strong>{distinct_queries}</strong> '
+                         f'distinct search queries in the returned rows '
+                         f'with <strong>{impr_total:,}</strong> {impr_word} during this period.</p>')
+        else:
+            lines.append(f'  <p><strong>{domain}</strong> received <strong>{impr_total:,}</strong> '
+                         f'{impr_word} during this period.</p>')
         lines.append('')
 
         clicks_val = f'{totals.get("clicks", 0):,}'
         impr_val = f'{totals.get("impressions", 0):,}'
         ctr_val = f'{totals.get("ctr", 0)}%'
-        rows_val = str(gsc_data.get("row_count", 0))
+        rows_val = str(distinct_queries) if query_rows else "n/a"
+        clicks_label = "Clicks (partial sum)" if partial else "Total Clicks"
+        impr_label = "Impressions (partial sum)" if partial else "Total Impressions"
+        ctr_label = "CTR (partial rows)" if partial else "Average CTR"
 
         # Metric cards in single row
         lines.append(f'  <h3>{section_num}.1 Key Metrics</h3>')
         lines.append('  <div class="four-col">')
-        lines.append(f'    <div class="col">{_metric_card(clicks_val, "Total Clicks", BRAND["primary"])}</div>')
-        lines.append(f'    <div class="col">{_metric_card(impr_val, "Total Impressions", BRAND["secondary"])}</div>')
-        lines.append(f'    <div class="col">{_metric_card(ctr_val, "Average CTR", BRAND["accent"])}</div>')
-        lines.append(f'    <div class="col">{_metric_card(rows_val, "Queries Found", BRAND["dark"])}</div>')
+        lines.append(f'    <div class="col">{_metric_card(clicks_val, clicks_label, BRAND["primary"])}</div>')
+        lines.append(f'    <div class="col">{_metric_card(impr_val, impr_label, BRAND["secondary"])}</div>')
+        lines.append(f'    <div class="col">{_metric_card(ctr_val, ctr_label, BRAND["accent"])}</div>')
+        lines.append(f'    <div class="col">{_metric_card(rows_val, "Distinct Queries", BRAND["dark"])}</div>')
         lines.append('  </div>')
         lines.append('  <hr class="divider">')
         lines.append('')
@@ -1650,8 +1713,8 @@ def _build_gsc_section(gsc_data, chart_paths, section_num=3, fig_start=1):
             "Top queries bar chart",
         ))
 
-    # Top queries table
-    rows = gsc_data.get("rows", [])
+    # Top queries table (query rows only; aggregate rows have no query)
+    rows = _gsc_query_rows(gsc_data)
     if rows:
         lines.append(f'  <h3>{section_num}.3 Query Detail Table</h3>')
         lines.append('  <table>')
@@ -1662,7 +1725,7 @@ def _build_gsc_section(gsc_data, chart_paths, section_num=3, fig_start=1):
         lines.append('    <tbody>')
         sorted_rows = sorted(rows, key=lambda r: r.get("impressions", 0), reverse=True)
         for i, r in enumerate(sorted_rows[:15], 1):
-            query = r.get("query", r.get("keys", ["?"])[0])
+            query = escape(_gsc_query_label(r))
             pos = r.get("position", 0)
             pos_cls = ("status-pass" if pos <= 3
                        else ("status-warn" if pos <= 10 else "status-fail"))
@@ -2180,7 +2243,7 @@ def generate_report(report_type, data, domain, output_dir, output_format="pdf"):
             domain, "Search Console Performance",
             "Google Search Analytics Report",
             score=f"{clicks:,}",
-            score_label="Total Clicks",
+            score_label="Clicks (partial sum)" if _gsc_totals_partial(gsc) else "Total Clicks",
             meta_items=[timestamp, "Google Search Console API"],
         ))
 

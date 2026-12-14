@@ -55,9 +55,13 @@ DataForSEO charges per API call. Be efficient:
 - If `"status": "needs_approval"` → show the cost estimate to the user and ask for confirmation before proceeding
 - If `"status": "blocked"` → inform the user that the daily budget limit would be exceeded; do NOT proceed
 
-**After each API call completes**, log the cost:
+`check` reserves the estimate against the daily limit and returns a `reservation_id`.
+If the user declines or the call will not run, release it:
+`"${CLAUDE_PLUGIN_ROOT}/scripts/claude-seo" run dataforseo_costs.py release <reservation_id>`
+
+**After each API call completes**, log the cost (settles the reservation):
 ```
-"${CLAUDE_PLUGIN_ROOT}/scripts/claude-seo" run dataforseo_costs.py log <endpoint> <actual_cost>
+"${CLAUDE_PLUGIN_ROOT}/scripts/claude-seo" run dataforseo_costs.py log <endpoint> <actual_cost> --reservation <reservation_id>
 ```
 
 **User commands for cost management:**

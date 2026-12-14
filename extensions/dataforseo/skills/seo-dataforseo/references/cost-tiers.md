@@ -48,7 +48,8 @@ Before any DataForSEO MCP call:
 2. If `status: "approved"` → proceed
 3. If `status: "needs_approval"` → show cost to user, ask to confirm
 4. If `status: "blocked"` → inform user daily limit would be exceeded
-5. After call completes, log: `"${CLAUDE_PLUGIN_ROOT}/scripts/claude-seo" run dataforseo_costs.py log <endpoint> <cost>`
+5. After call completes, log: `"${CLAUDE_PLUGIN_ROOT}/scripts/claude-seo" run dataforseo_costs.py log <endpoint> <cost> --reservation <reservation_id>`
+6. If the call will not run, release the reservation `check` returned: `"${CLAUDE_PLUGIN_ROOT}/scripts/claude-seo" run dataforseo_costs.py release <reservation_id>` (unreleased reservations expire after 15 minutes)
 
 ## Warn Endpoints
 

@@ -33,26 +33,32 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       ref: ${{ steps.ref.outputs.ref }}
+      source: ${{ steps.ref.outputs.source }}
     steps:
       - id: ref
-        name: Validate released source ref
+        name: Validate installer source
         env:
-          # Manual runs install a released tag or main. Pull requests from this
-          # repository install their own head branch, so the installer under
-          # test is the one in the PR rather than the previous release.
-          TARGET_REF: ${{ inputs.target_ref || github.head_ref || 'v2.3.1' }}
+          # Manual runs are the explicit release test: they install a released
+          # tag or main of the upstream package. Pull requests install the
+          # checked-out PR revision itself (source=local), never a branch of
+          # the same name looked up in another repository.
+          TARGET_REF: ${{ inputs.target_ref || 'v2.3.1' }}
           EVENT_NAME: ${{ github.event_name }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "workflow_dispatch" && ! "$TARGET_REF" =~ ^(main|v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+          if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
+            printf 'source=local\nref=\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ ! "$TARGET_REF" =~ ^(main|v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
             echo "::error::target_ref must be main or a stable vX.Y.Z tag."
             exit 1
           fi
           git ls-remote --exit-code --refs \
             https://github.com/AgriciDaniel/claude-seo.git \
             "refs/heads/$TARGET_REF" "refs/tags/$TARGET_REF" >/dev/null
-          printf 'ref=%s\n' "$TARGET_REF" >> "$GITHUB_OUTPUT"
+          printf 'source=upstream\nref=%s\n' "$TARGET_REF" >> "$GITHUB_OUTPUT"
 
   smoke:
     name: Windows install, runtime, uninstall
@@ -83,12 +89,27 @@ jobs:
           "TEMP=$tempRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "TMP=$tempRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Install released manual package
+      - name: Install manual package
         shell: pwsh
         env:
-          CLAUDE_SEO_TAG: ${{ needs.validate-ref.outputs.ref }}
+          INSTALL_SOURCE: ${{ needs.validate-ref.outputs.source }}
+          INSTALL_REF: ${{ needs.validate-ref.outputs.ref }}
         run: |
           $ErrorActionPreference = "Stop"
+          if ($env:INSTALL_SOURCE -eq "local") {
+            # Install exactly the checked-out revision through a local Git
+            # source, so a fork-only branch works and a same-named upstream
+            # branch can never be installed in its place.
+            $expectedSha = (git rev-parse HEAD).Trim()
+            $localRef = "ci-smoke-$env:GITHUB_RUN_ID"
+            git branch --force $localRef HEAD
+            if ($LASTEXITCODE -ne 0) { throw "Could not create local smoke branch" }
+            $env:CLAUDE_SEO_REPO_URL = "file:///" + ((Get-Location).Path -replace '\\', '/')
+            $env:CLAUDE_SEO_TAG = $localRef
+            $env:CLAUDE_SEO_KEEP_TEMP = "1"
+          } else {
+            $env:CLAUDE_SEO_TAG = $env:INSTALL_REF
+          }
           ./install.ps1
           $skillRoot = Join-Path $env:USERPROFILE ".claude\skills\seo"
           $required = @(
@@ -103,6 +124,26 @@ jobs:
             if (-not (Test-Path $path -PathType Leaf)) {
               throw "Installer did not create required file: $relativePath"
             }
+          }
+          if ($env:INSTALL_SOURCE -eq "local") {
+            $cloneDir = Join-Path $env:TEMP "claude-seo-install"
+            $installedSha = (git -C $cloneDir rev-parse HEAD).Trim()
+            if ($installedSha -ne $expectedSha) {
+              throw "Installed revision $installedSha is not the PR revision $expectedSha"
+            }
+            # Markdown is rewritten on install, so compare files copied verbatim.
+            $fixtures = @{
+              "scripts\runtime.py" = "scripts\runtime.py";
+              "data\google-updates.json" = "data\google-updates.json"
+            }
+            foreach ($installedPath in $fixtures.Keys) {
+              $installedHash = (Get-FileHash (Join-Path $skillRoot $installedPath)).Hash
+              $checkoutHash = (Get-FileHash $fixtures[$installedPath]).Hash
+              if ($installedHash -ne $checkoutHash) {
+                throw "Installed $installedPath does not match the PR checkout"
+              }
+            }
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $cloneDir
           }
 
       - name: Verify installed runtime and Google updates
@@ -196,12 +237,27 @@ jobs:
           "TEMP=$tempRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "TMP=$tempRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Install released manual package
+      - name: Install manual package
         shell: powershell
         env:
-          CLAUDE_SEO_TAG: ${{ needs.validate-ref.outputs.ref }}
+          INSTALL_SOURCE: ${{ needs.validate-ref.outputs.source }}
+          INSTALL_REF: ${{ needs.validate-ref.outputs.ref }}
         run: |
           $ErrorActionPreference = "Stop"
+          if ($env:INSTALL_SOURCE -eq "local") {
+            # Install exactly the checked-out revision through a local Git
+            # source, so a fork-only branch works and a same-named upstream
+            # branch can never be installed in its place.
+            $expectedSha = (git rev-parse HEAD).Trim()
+            $localRef = "ci-smoke-$env:GITHUB_RUN_ID"
+            git branch --force $localRef HEAD
+            if ($LASTEXITCODE -ne 0) { throw "Could not create local smoke branch" }
+            $env:CLAUDE_SEO_REPO_URL = "file:///" + ((Get-Location).Path -replace '\\', '/')
+            $env:CLAUDE_SEO_TAG = $localRef
+            $env:CLAUDE_SEO_KEEP_TEMP = "1"
+          } else {
+            $env:CLAUDE_SEO_TAG = $env:INSTALL_REF
+          }
           ./install.ps1
           $skillRoot = Join-Path $env:USERPROFILE ".claude\skills\seo"
           $required = @(
@@ -216,6 +272,26 @@ jobs:
             if (-not (Test-Path $path -PathType Leaf)) {
               throw "Installer did not create required file: $relativePath"
             }
+          }
+          if ($env:INSTALL_SOURCE -eq "local") {
+            $cloneDir = Join-Path $env:TEMP "claude-seo-install"
+            $installedSha = (git -C $cloneDir rev-parse HEAD).Trim()
+            if ($installedSha -ne $expectedSha) {
+              throw "Installed revision $installedSha is not the PR revision $expectedSha"
+            }
+            # Markdown is rewritten on install, so compare files copied verbatim.
+            $fixtures = @{
+              "scripts\runtime.py" = "scripts\runtime.py";
+              "data\google-updates.json" = "data\google-updates.json"
+            }
+            foreach ($installedPath in $fixtures.Keys) {
+              $installedHash = (Get-FileHash (Join-Path $skillRoot $installedPath)).Hash
+              $checkoutHash = (Get-FileHash $fixtures[$installedPath]).Hash
+              if ($installedHash -ne $checkoutHash) {
+                throw "Installed $installedPath does not match the PR checkout"
+              }
+            }
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $cloneDir
           }
 
       - name: Verify installed runtime and Google updates

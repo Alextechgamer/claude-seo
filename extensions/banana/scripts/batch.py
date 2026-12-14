@@ -27,6 +27,21 @@ DEFAULT_RESOLUTION = "1K"
 DEFAULT_RATIO = "1:1"
 
 
+def _cell(row, key):
+    """Return a trimmed cell value, treating absent or short-row cells as empty.
+
+    csv.DictReader fills cells missing from a short row with None, and
+    dict.get only applies its fallback for absent keys, so a header that
+    declares optional columns must not crash on a prompt-only row.
+    """
+    value = row.get(key)
+    if value is None:
+        return ""
+    if isinstance(value, list):  # surplus cells collected under restkey
+        return ""
+    return str(value).strip()
+
+
 def estimate_cost(unit_cost):
     """Estimate cost for a single image from a user-verified unit cost."""
     return unit_cost
@@ -55,7 +70,7 @@ def main():
                 print(json.dumps({"error": True, "message": "CSV must have a 'prompt' column header"}))
                 sys.exit(1)
             for i, row in enumerate(reader, start=2):  # Line 2+ (1 is header)
-                prompt = row.get("prompt", "").strip()
+                prompt = _cell(row, "prompt")
                 if not prompt:
                     errors.append(f"Row {i}: missing prompt")
                     continue
@@ -63,22 +78,26 @@ def main():
                 rows.append({
                     "row": i,
                     "prompt": prompt,
-                    "ratio": row.get("ratio", "").strip() or DEFAULT_RATIO,
-                    "resolution": row.get("resolution", "").strip() or DEFAULT_RESOLUTION,
-                    "model": row.get("model", "").strip() or args.model,
-                    "preset": row.get("preset", "").strip() or None,
+                    "ratio": _cell(row, "ratio") or DEFAULT_RATIO,
+                    "resolution": _cell(row, "resolution") or DEFAULT_RESOLUTION,
+                    "model": _cell(row, "model") or args.model,
+                    "preset": _cell(row, "preset") or None,
                 })
     except (csv.Error, UnicodeDecodeError) as e:
         print(json.dumps({"error": True, "message": f"Failed to parse CSV: {e}"}))
         sys.exit(1)
 
+    # stdout carries exactly one JSON document; human diagnostics go to stderr.
     if errors:
-        print("Validation errors:")
+        print("Validation errors:", file=sys.stderr)
         for e in errors:
-            print(f"  - {e}")
+            print(f"  - {e}", file=sys.stderr)
         if not rows:
+            print(json.dumps({"error": True, "status": "invalid",
+                              "message": "No valid rows in CSV",
+                              "rows": [], "total_count": 0,
+                              "errors": errors}, indent=2))
             sys.exit(1)
-        print()
 
     # Cost estimate
     unit_cost = estimate_cost(args.unit_cost)
@@ -88,7 +107,8 @@ def main():
                     else "No estimate; pass --unit-cost after checking current Google pricing")
 
     # Output structured JSON for Claude to consume
-    print(json.dumps({"rows": rows, "total_count": len(rows),
+    status = "partial" if errors else "ok"
+    print(json.dumps({"status": status, "rows": rows, "total_count": len(rows),
                        "estimated_cost": total_cost,
                        "pricing_note": pricing_note,
                        "errors": errors}, indent=2))

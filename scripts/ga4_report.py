@@ -66,6 +66,37 @@ def _resolve_property(property_id: str) -> str:
     return f"properties/{property_id}"
 
 
+def _organic_search_filter():
+    """Filter restricting a report to the Organic Search channel group."""
+    return FilterExpression(
+        filter=Filter(
+            field_name="sessionDefaultChannelGroup",
+            string_filter=Filter.StringFilter(
+                match_type=Filter.StringFilter.MatchType.EXACT,
+                value="Organic Search",
+            ),
+        )
+    )
+
+
+def _period_total_users(client, prop: str, start_date: str, end_date: str):
+    """Distinct organic users for the whole period.
+
+    totalUsers is not additive across days: a visitor active on 28 days is
+    one user for the period but 28 in a sum of daily rows. Query it without
+    a date dimension so GA4 de-duplicates across the range.
+    """
+    response = client.run_report(RunReportRequest(
+        property=prop,
+        metrics=[Metric(name="totalUsers")],
+        date_ranges=[DateRange(start_date=start_date, end_date=end_date)],
+        dimension_filter=_organic_search_filter(),
+    ))
+    if not response.rows:
+        return 0
+    return int(response.rows[0].metric_values[0].value)
+
+
 def organic_traffic_report(
     property_id: str,
     days: int = 28,
@@ -224,10 +255,15 @@ def organic_traffic_report(
         # Non-fatal: daily data succeeded, pages failed
         result["pages_error"] = f"Error fetching top pages: {e}"
 
-    # Calculate totals
+    # Calculate totals. Sessions and pageviews are additive across days;
+    # users are not, so the period figure comes from an undated query.
     if result["daily_data"]:
         total_sessions = sum(d["sessions"] for d in result["daily_data"])
-        total_users = sum(d["users"] for d in result["daily_data"])
+        try:
+            total_users = _period_total_users(client, prop, start_date, end_date)
+        except Exception as e:
+            total_users = None
+            result["users_error"] = f"Error fetching period users: {e}"
         total_pageviews = sum(d["pageviews"] for d in result["daily_data"])
         result["totals"] = {
             "sessions": total_sessions,
@@ -459,7 +495,9 @@ def main():
             print(f"Property: {prop}")
             dr = result.get("date_range", {})
             print(f"Period: {dr.get('start')} to {dr.get('end')}")
-            print(f"\nSessions: {totals.get('sessions', 0):,} | Users: {totals.get('users', 0):,} | Pageviews: {totals.get('pageviews', 0):,}")
+            users = totals.get("users")
+            users_text = f"{users:,}" if users is not None else "unavailable"
+            print(f"\nSessions: {totals.get('sessions', 0):,} | Users: {users_text} | Pageviews: {totals.get('pageviews', 0):,}")
             print(f"Avg Daily Sessions: {totals.get('avg_daily_sessions', 0):,.0f}")
 
             quota = result.get("quota_tokens_used")

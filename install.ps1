@@ -119,6 +119,9 @@ $RepoUrl = "https://github.com/AgriciDaniel/claude-seo"
 # (tests/test_manifest_consistency.py) enforces this matches plugin.json.
 # Override: $env:CLAUDE_SEO_TAG = 'main'; .\install.ps1
 $RepoTag = if ($env:CLAUDE_SEO_TAG) { $env:CLAUDE_SEO_TAG } else { 'v2.3.1' }
+# Override the clone source (for example a local checkout as file:///C:/src/claude-seo
+# in CI, so a pull request installs its own revision rather than upstream).
+if ($env:CLAUDE_SEO_REPO_URL) { $RepoUrl = $env:CLAUDE_SEO_REPO_URL }
 
 # Create directories
 New-Item -ItemType Directory -Force -Path $SkillDir | Out-Null
