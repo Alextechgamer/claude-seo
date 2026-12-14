@@ -169,3 +169,123 @@ def test_isolated_config_dir_is_honoured(tmp_path) -> None:
     """Tests must never write to the operator's real ledger."""
     _run(tmp_path, "log", "on_page_lighthouse", "0.02")
     assert (tmp_path / "dataforseo-ledger.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# R112: atomic check-and-reserve
+# ---------------------------------------------------------------------------
+
+
+def _set_limit(config_dir: Path, limit: str) -> None:
+    result = _run(config_dir, "config", "--mode", "threshold", "--daily-limit", limit)
+    assert result.returncode == 0, result.stdout
+
+
+def test_concurrent_checks_cannot_overcommit_the_daily_limit(tmp_path) -> None:
+    """Each request fits alone; together they exceed the limit.
+
+    Before the fix, `check` read a snapshot and released the lock without
+    recording anything, so every concurrent caller was approved against the
+    same remaining balance.
+    """
+    _set_limit(tmp_path, "0.08")  # one 0.05 call fits, two do not
+    endpoint = "kw_data_google_ads_search_volume"  # 0.05, below threshold
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: _run(tmp_path, "check", endpoint), range(8)))
+
+    payloads = [json.loads(r.stdout) for r in results]
+    allowed = [p for p in payloads if p["status"] != "blocked"]
+    blocked = [p for p in payloads if p["status"] == "blocked"]
+    assert len(allowed) == 1, payloads
+    assert len(blocked) == 7
+    assert allowed[0]["reservation_id"]
+
+
+def test_log_settles_reservation_and_release_frees_budget(tmp_path) -> None:
+    _set_limit(tmp_path, "0.08")
+    endpoint = "kw_data_google_ads_search_volume"
+
+    first = json.loads(_run(tmp_path, "check", endpoint).stdout)
+    assert first["status"] == "approved"
+    assert json.loads(_run(tmp_path, "check", endpoint).stdout)["status"] == "blocked"
+
+    released = json.loads(_run(tmp_path, "release", first["reservation_id"]).stdout)
+    assert released["status"] == "released"
+
+    second = json.loads(_run(tmp_path, "check", endpoint).stdout)
+    assert second["status"] == "approved"
+    logged = json.loads(
+        _run(tmp_path, "log", endpoint, "0.05", "--reservation", second["reservation_id"]).stdout
+    )
+    assert logged["settled_reservation"] == second["reservation_id"]
+
+    ledger = json.loads((tmp_path / "dataforseo-ledger.json").read_text())
+    assert ledger["reservations"] == []
+    today = json.loads(_run(tmp_path, "today").stdout)
+    assert today["total_usd"] == pytest.approx(0.05)
+    assert today["reserved_usd"] == 0
+
+
+def test_abandoned_reservation_expires(tmp_path) -> None:
+    _set_limit(tmp_path, "0.08")
+    endpoint = "kw_data_google_ads_search_volume"
+    assert json.loads(_run(tmp_path, "check", endpoint).stdout)["status"] == "approved"
+
+    ledger_path = tmp_path / "dataforseo-ledger.json"
+    ledger = json.loads(ledger_path.read_text())
+    ledger["reservations"][0]["expires_at_epoch"] = 1.0  # long past
+    ledger_path.write_text(json.dumps(ledger))
+
+    assert json.loads(_run(tmp_path, "check", endpoint).stdout)["status"] == "approved"
+
+
+# ---------------------------------------------------------------------------
+# R113: invalid numeric input never reaches the ledger
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("check", "on_page_lighthouse", "--count", "0"),
+        ("check", "on_page_lighthouse", "--count", "-3"),
+        ("estimate", "on_page_lighthouse", "--count", "0"),
+        ("log", "on_page_lighthouse", "-0.5"),
+        ("log", "on_page_lighthouse", "nan"),
+        ("log", "on_page_lighthouse", "inf"),
+        ("config", "--daily-limit", "nan"),
+        ("config", "--daily-limit", "-1"),
+        ("config", "--threshold", "inf"),
+        ("summary", "--days", "0"),
+    ],
+)
+def test_invalid_numbers_are_rejected_without_changing_state(tmp_path, argv) -> None:
+    _run(tmp_path, "log", "on_page_lighthouse", "0.02")
+    ledger_before = (tmp_path / "dataforseo-ledger.json").read_text()
+    config_path = tmp_path / "dataforseo-costs.json"
+    config_before = config_path.read_text() if config_path.exists() else None
+
+    result = _run(tmp_path, *argv)
+    assert result.returncode == 1
+    payload = json.loads(result.stdout)  # strict, parseable output
+    assert payload["status"] == "error"
+    assert (tmp_path / "dataforseo-ledger.json").read_text() == ledger_before
+    assert (config_path.read_text() if config_path.exists() else None) == config_before
+
+
+@pytest.mark.parametrize("bad_cost", ["NaN", "Infinity", "-1"])
+def test_nonfinite_or_negative_ledger_balance_fails_closed(tmp_path, bad_cost) -> None:
+    ledger_path = tmp_path / "dataforseo-ledger.json"
+    original = (
+        '{"entries": [{"timestamp": "2026-01-01T00:00:00", '
+        f'"endpoint": "x", "cost": {bad_cost}}}]}}'
+    )
+    ledger_path.write_text(original)
+
+    for argv in (("check", "on_page_lighthouse"), ("log", "on_page_lighthouse", "0.01"), ("today",)):
+        result = _run(tmp_path, *argv)
+        assert result.returncode == 1, argv
+        payload = json.loads(result.stdout)
+        assert payload["status"] == "error"
+    assert ledger_path.read_text() == original
